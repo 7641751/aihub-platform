@@ -8,13 +8,28 @@ import com.aihub.gateway.upstream.UpstreamProperties;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentMatchers;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.random.RandomGeneratorFactory;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 /**
  * 路由是「一次请求打到哪条渠道」的唯一决策点，也是故障转移的<b>输入</b>：它返回的是<b>有序候选列表</b>，
@@ -50,17 +65,12 @@ class RouteResolverTest {
                 RandomGeneratorFactory.of("L64X128MixRandom").create(seed), registry);
     }
 
-    /** 永不熔断的替身：只覆盖 isOpen，其余方法不被本类使用。 */
+    /** 所有候选都健康的替身。 */
     private static ChannelCircuitBreaker noCircuit() {
-        return new ChannelCircuitBreaker(null, System::currentTimeMillis) {
-            @Override
-            public boolean isOpen(long channelId) {
-                return false;
-            }
-        };
+        return brokenOnly();
     }
 
-    /** 指定一组「已熔断」渠道的替身。 */
+    /** 按输入候选返回预设熔断集合。 */
     private static ChannelCircuitBreaker brokenOnly(long... brokenIds) {
         List<Long> broken = new ArrayList<>();
         for (long id : brokenIds) {
@@ -68,10 +78,50 @@ class RouteResolverTest {
         }
         return new ChannelCircuitBreaker(null, System::currentTimeMillis) {
             @Override
-            public boolean isOpen(long channelId) {
-                return broken.contains(channelId);
+            public Set<Long> openChannels(List<Long> channelIds) {
+                return channelIds.stream().filter(broken::contains).collect(Collectors.toUnmodifiableSet());
             }
         };
+    }
+
+    @Test
+    @SuppressWarnings("rawtypes")
+    void fiveUsableCandidatesShareOneLookupEvenWhenRedisTimesOut() {
+        ConfigSnapshot config = snapshot(List.of(
+                        new ModelRouteDescriptor("m", 11L, 1, 0, "ACTIVE"),
+                        new ModelRouteDescriptor("m", 12L, 1, 1, "ACTIVE"),
+                        new ModelRouteDescriptor("m", 13L, 1, 2, "ACTIVE"),
+                        new ModelRouteDescriptor("m", 14L, 1, 3, "ACTIVE"),
+                        new ModelRouteDescriptor("m", 15L, 1, 4, "ACTIVE"),
+                        new ModelRouteDescriptor("m", 11L, 9, 5, "ACTIVE"),
+                        new ModelRouteDescriptor("m", 99L, 1, 6, "ACTIVE")),
+                List.of(channel(11L, "primary"), channel(12L, "backup"), channel(13L, "third"),
+                        channel(14L, "fourth"), channel(15L, "fifth")));
+        List<String> keys = List.of("aihub:channel:circuit:11", "aihub:channel:circuit:12",
+                "aihub:channel:circuit:13", "aihub:channel:circuit:14", "aihub:channel:circuit:15");
+        var redis = mock(StringRedisTemplate.class, RETURNS_DEEP_STUBS);
+        var breaker = new ChannelCircuitBreaker(redis, () -> 1_000_000L);
+        breaker.markOpen(11L);
+        clearInvocations(redis);
+        when(redis.execute(ArgumentMatchers.<RedisScript<List>>any(), eq(keys)))
+                .thenThrow(new IllegalStateException("test Redis timeout"));
+
+        var candidates = resolver(config, breaker, 7L).candidates("m");
+
+        verify(redis).execute(ArgumentMatchers.<RedisScript<List>>any(), eq(keys));
+        verify(redis, never()).hasKey(anyString());
+        verifyNoMoreInteractions(redis);
+        assertThat(ids(candidates)).containsExactly(12L, 13L, 14L, 15L, 11L);
+    }
+
+    @Test
+    void routingSkipsRedisWhenEveryRouteIsFilteredOut() {
+        ConfigSnapshot config = snapshot(List.of(new ModelRouteDescriptor("m", 99L, 1, 0, "ACTIVE")), List.of());
+        var redis = mock(StringRedisTemplate.class);
+        var breaker = new ChannelCircuitBreaker(redis, () -> 1_000_000L);
+
+        assertThat(resolver(config, breaker, 7L).candidates("m")).isEmpty();
+        verifyNoInteractions(redis);
     }
 
     @Test

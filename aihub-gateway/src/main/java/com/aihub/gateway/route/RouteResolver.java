@@ -114,6 +114,12 @@ public class RouteResolver {
         if (grouped.isEmpty()) {
             return List.of();
         }
+
+        List<Long> channelIds = grouped.values().stream()
+                .flatMap(List::stream)
+                .map(entry -> entry.channel().id())
+                .toList();
+        Set<Long> openChannels = breaker.openChannels(channelIds);
         // 两层结果：所有组的「未熔断」渠道先按 priority 升序排完，再排「已熔断」的渠道。
         // 熔断渠道是**最后手段**（last resort），不是被删除：删掉会让「唯一候选恰好被熔断」
         // 退化成无候选（404），而全熔断时「试一次」比「告诉客户端没这个模型」更诚实（决策 10）。
@@ -124,7 +130,7 @@ public class RouteResolver {
             List<Entry> healthy = new ArrayList<>();
             List<Entry> broken = new ArrayList<>();
             for (Entry entry : group) {
-                if (breaker.isOpen(entry.channel().id())) {
+                if (openChannels.contains(entry.channel().id())) {
                     broken.add(entry);
                 } else {
                     healthy.add(entry);
