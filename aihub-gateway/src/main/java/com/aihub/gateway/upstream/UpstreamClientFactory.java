@@ -6,6 +6,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.util.StringUtils;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
 import reactor.netty.http.client.HttpClient;
 
 import java.nio.charset.StandardCharsets;
@@ -114,7 +115,9 @@ public class UpstreamClientFactory {
         }
         WebClient.Builder builder = WebClient.builder()
                 .baseUrl(baseUrl)
-                .clientConnector(new ReactorClientHttpConnector(httpClient));
+                .clientConnector(new ReactorClientHttpConnector(httpClient))
+                // 交付响应头前结束头部订阅，避免中继取消时由连接器抢先读取响应体。
+                .filter((request, next) -> next.exchange(request).delayUntil(response -> Mono.empty()));
         if (StringUtils.hasText(defaultApiKey)) {
             builder.defaultHeader(HttpHeaders.AUTHORIZATION, "Bearer " + defaultApiKey);
         }

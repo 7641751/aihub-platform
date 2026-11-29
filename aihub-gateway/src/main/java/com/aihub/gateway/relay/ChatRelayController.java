@@ -33,10 +33,13 @@ import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 import reactor.core.scheduler.Schedulers;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 
 /**
  * 字节透传代理：把请求体原样交给<b>某一条候选渠道</b>的上游，再把上游的<b>状态码、响应体字节与
@@ -56,7 +59,8 @@ import java.util.Set;
  *       结构性地上界于 {@code min(候选数, MAX_ATTEMPTS)}；</li>
  *   <li>每条渠道用它<b>自己的</b> base-url / 超时（{@link UpstreamClientFactory#forChannel}）与
  *       <b>自己解密出来的密钥</b>（逐请求注入 {@code Authorization}，绝不挂在共享客户端上）；</li>
- *   <li>上游 5xx / 超时 / 连不上 → 试下一个候选；上游 <b>429</b> → 先给该渠道打熔断标记（30s）再试下一个；
+ *   <li>上游 5xx / 超时 / 连不上 → 试下一个候选；真实渠道的 <b>429</b> → 记录本机熔断并等待共享标记，
+ *       随后释放响应体并切换或转发最后一个候选的响应；
  *       上游 <b>4xx（非 429）</b> → 不切换，原样透传；</li>
  *   <li><b>切换的前提是「响应尚未提交」</b>。{@link #relay} 开始写字节之后响应即提交，因此
  *       「上游响应头到达但 body 还没写」这段窗口是唯一的合法切换时机 —— 一旦有字节转发出去，
@@ -321,10 +325,7 @@ public class ChatRelayController {
      * {@code onErrorResume} 里被折成 {@code true}，于是它<b>不会</b>再向外传播，也就<b>不可能</b>回到
      * 调用方的受保护区域里触发第二次订阅（见 {@link #attempt} 的上界说明）。
      *
-     * <p>429 的熔断标记、5xx/4xx 的分类、以及「最后一个候选原样回写」的语义都与改造前逐字相同；
-     * 变的只是「换下一个候选」这件事由谁执行。
-     *
-     * @return {@code true} = 这条候选失败、且还有下一个候选，调用方应继续；空完成 = 响应已由
+     * @return {@code true} = 这条候选失败、且还有下一个候选，调用方应继续；{@code false} = 响应已由
      *         {@link #relay} 回写，不再切换；错误 = 没有下一个候选，或响应已提交（交给顶层收尾）
      */
     private Mono<Boolean> tryCandidate(ChannelDescriptor channel, WebClient client, String apiKey, int index,
@@ -342,30 +343,11 @@ public class ChatRelayController {
             }
             return spec.bodyValue(prepared.bodyToForward())
                     .exchangeToMono(upstream -> {
-                        int status = upstream.statusCode().value();
-                        if (status == 429 && !LegacyChannel.isLegacy(channel.id())) {
-                            // 429 = 该渠道的速率/配额已满：立刻跨实例熔断 30 秒（决策 10）。
-                            // 即便这是最后一个候选、马上就要把 429 透传给客户端，标记也必须打 ——
-                            // 它影响的正是**后续**请求的路由。
-                            //
-                            // 遗留哨兵（id = Long.MIN_VALUE）是唯一的例外：它不是 channel 表里的主键，
-                            // 为它写一条 aihub:channel:circuit:<哨兵> 没有任何路由会去读，却会让
-                            // 「这个键空间里只放真实渠道 id」不再成立。429 照旧原样透传。
-                            circuitBreaker.markOpen(channel.id());
+                        if (upstream.statusCode().value() == 429 && !LegacyChannel.isLegacy(channel.id())) {
+                            return afterCircuitMark(upstream, channel.id(), marked ->
+                                    finishCandidate(marked, channel, index, hasNext, response, metering));
                         }
-                        // 两条分类规则塌成**一个**判定（RelayAttempts.FailoverDecision）：「可切换」（5xx/429）
-                        // 换下一个候选；「客户端的错必须原样透传」（4xx 非 429）不换。旧的写法把两条规则
-                        // 用 `&& !` 拼起来，但它们在每个 int 上互斥 —— 那个 `!` 是惰性的，删掉不会有任何
-                        // 用例变红（铁律于是只活在测试里）。现在控制器读的是分类器本身，每个状态码恰好
-                        // 落在一个分支上，4xx 的原样透传是决策路径上的一等公民。
-                        boolean switchable = RelayAttempts.decision(status).failover();
-                        if (hasNext && switchable) {
-                            log.warn("渠道 {}（{}）返回 {}，尝试下一个候选渠道（第 {} 个候选失败）",
-                                    channel.id(), channel.name(), status, index + 1);
-                            // releaseBody 防止连接泄漏，然后再切下一个。
-                            return upstream.releaseBody().thenReturn(true);
-                        }
-                        return relay(upstream, response, metering).thenReturn(false);
+                        return finishCandidate(upstream, channel, index, hasNext, response, metering);
                     });
         }).onErrorResume(RelayAttempts::isUpstreamFailure, ex -> {
             if (hasNext && !response.isCommitted()) {
@@ -377,6 +359,38 @@ public class ChatRelayController {
             // 没有下一个候选，或响应已经提交：交给顶层收尾（502 / 结束这段流）。
             return Mono.error(ex);
         });
+    }
+
+    private Mono<Boolean> afterCircuitMark(ClientResponse upstream, long channelId,
+                                           Function<ClientResponse, Mono<Boolean>> handle) {
+        Mono<Void> mark = circuitBreaker.markOpenAsync(channelId);
+        var bodyClaimed = new AtomicBoolean();
+        ClientResponse guarded = upstream.mutate()
+                .body(body -> Flux.defer(() -> bodyClaimed.compareAndSet(false, true) ? body : Flux.empty()))
+                .build();
+        // 等待期间取消时接管尚未订阅的响应体；已经开始的读取由中继链传播取消。
+        return Mono.usingWhen(
+                Mono.just(guarded),
+                pending -> mark.then(Mono.defer(() -> handle.apply(pending))),
+                completed -> Mono.empty(),
+                (failed, error) -> Mono.empty(),
+                cancelled -> cancelled.releaseBody()
+                        .timeout(Duration.ofSeconds(1))
+                        .onErrorResume(error -> {
+                            log.debug("释放取消的 429 响应体时结束等待，渠道 {}", channelId, error);
+                            return Mono.empty();
+                        }));
+    }
+
+    private Mono<Boolean> finishCandidate(ClientResponse upstream, ChannelDescriptor channel, int index,
+                                          boolean hasNext, ServerHttpResponse response, RelayMetering metering) {
+        int status = upstream.statusCode().value();
+        if (hasNext && RelayAttempts.decision(status).failover()) {
+            log.warn("渠道 {}（{}）返回 {}，尝试下一个候选渠道（第 {} 个候选失败）",
+                    channel.id(), channel.name(), status, index + 1);
+            return upstream.releaseBody().thenReturn(true);
+        }
+        return relay(upstream, response, metering).thenReturn(false);
     }
 
     /**

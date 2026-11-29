@@ -23,6 +23,7 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -79,6 +80,7 @@ class AttemptBoundRelayTest {
         clientFactory = new RecordingClientFactory(new UpstreamProperties(DEAD_BASE_URL, null, MODEL));
         circuitBreaker = mock(ChannelCircuitBreaker.class);
         lenient().when(circuitBreaker.isOpen(anyLong())).thenReturn(false);
+        when(circuitBreaker.markOpenAsync(12L)).thenReturn(Mono.empty());
         meteringPublisher = mock(MeteringPublisher.class);
 
         RouteResolver routeResolver = mock(RouteResolver.class);
@@ -147,9 +149,9 @@ class AttemptBoundRelayTest {
         assertThat(standby.requestCount()).as("429 渠道只被打过一次（不得被重新命中）").isEqualTo(1);
 
         // 熔断标记只属于返回 429 的那条，且只打一次：5xx 与连不上都不得打（决策 10）。
-        verify(circuitBreaker, times(1)).markOpen(12L);
-        verify(circuitBreaker, never()).markOpen(11L);
-        verify(circuitBreaker, never()).markOpen(13L);
+        verify(circuitBreaker, times(1)).markOpenAsync(12L);
+        verify(circuitBreaker, never()).markOpenAsync(11L);
+        verify(circuitBreaker, never()).markOpenAsync(13L);
 
         ArgumentCaptor<MeteringEvent> events = ArgumentCaptor.forClass(MeteringEvent.class);
         verify(meteringPublisher).publish(events.capture());

@@ -177,7 +177,7 @@ class UnusableChannelRelayTest {
      * （{@code -9223372036854775808}）不是 {@code channel} 表里的真实主键，为它写一条
      * {@code aihub:channel:circuit:<哨兵>} 会让「这个键空间里只有真实渠道 id」不再成立。
      *
-     * <p>判别性：修前那条路径会调用 {@code markOpen(Long.MIN_VALUE)}，{@code never()} 立刻红。
+     * <p>遗留哨兵不会进入 {@code markOpenAsync}，响应本身仍按原样转发。
      * 429 本身仍然必须原样透传（这条渠道是唯一候选，没有下一个可切）。
      */
     @Test
@@ -197,7 +197,7 @@ class UnusableChannelRelayTest {
         assertThat(exchange.getResponse().getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
         assertThat(exchange.getResponse().getBodyAsString().block())
                 .contains("legacy upstream rate limited");
-        verify(circuitBreaker, never()).markOpen(anyLong());
+        verify(circuitBreaker, never()).markOpenAsync(anyLong());
         assertThat(clientFactory.requestedChannelIds()).containsExactly(LegacyChannel.ID);
     }
 
