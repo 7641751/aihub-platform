@@ -1,16 +1,22 @@
 package com.aihub.gateway.route;
 
+import com.aihub.common.config.ChannelCircuitScript;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
 
 /**
  * 渠道熔断：上游回 429 时为该渠道发布一个 <b>30 秒</b>的共享标记，供各网关实例的后续路由判定使用。
@@ -55,6 +61,9 @@ public class ChannelCircuitBreaker {
 
     public static final String OPEN_VALUE = "OPEN";
 
+    @SuppressWarnings("rawtypes")
+    private static final RedisScript<List> READ_FLAGS = RedisScript.of(ChannelCircuitScript.READ_FLAGS, List.class);
+
     private final StringRedisTemplate redis;
     private final LongSupplier clockMillis;
     private final Scheduler writeScheduler;
@@ -80,6 +89,34 @@ public class ChannelCircuitBreaker {
             return exists;
         }
         return isLocallyOpen(channelId);
+    }
+
+    /** 批量读取熔断状态。共享状态不可用时整批采用本机镜像。 */
+    public Set<Long> openChannels(List<Long> channelIds) {
+        if (channelIds.isEmpty()) {
+            return Set.of();
+        }
+        List<String> keys = channelIds.stream().map(ChannelCircuitBreaker::key).toList();
+        try {
+            List<?> flags = redis.execute(READ_FLAGS, keys);
+            if (flags == null || flags.size() != channelIds.size()) {
+                throw new IllegalStateException("熔断批量查询返回的状态数与候选数不符");
+            }
+            Set<Long> open = new HashSet<>();
+            var ids = channelIds.iterator();
+            for (Object flag : flags) {
+                Long channelId = ids.next();
+                if (Long.valueOf(1L).equals(flag)) {
+                    open.add(channelId);
+                } else if (!Long.valueOf(0L).equals(flag)) {
+                    throw new IllegalStateException("熔断批量查询返回了无效状态");
+                }
+            }
+            return Set.copyOf(open);
+        } catch (RuntimeException failure) {
+            log.debug("批量读取渠道熔断状态失败，使用本机镜像: {}", failure.toString());
+            return channelIds.stream().filter(this::isLocallyOpen).collect(Collectors.toUnmodifiableSet());
+        }
     }
 
     /** 同步写入本机镜像和共享标记。 */
