@@ -2,9 +2,12 @@ package com.aihub.gateway.route;
 
 import com.aihub.gateway.config.ConfigClient;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -25,24 +28,23 @@ import java.util.concurrent.ThreadLocalRandom;
  *       （与 {@code ConfigConfig} / {@code MeteringConfig} 的同一套理由）。</li>
  * </ul>
  *
- * <p><b>登记的调度缺口（评审遗留，不在本任务修）</b>：{@code configClient::current} 会被
- * {@link RouteResolver#candidates(String)} 在<b>每一个被中继的请求</b>上读到（回源本身被冷却窗口限制成
- * 「每窗口至多一次」，但读快照这件事是逐请求的）。生产默认 {@code aihub.ratelimit.enabled=true}，因此
- * 请求路径在可阻塞的弹性线程池上；而网关的<b>测试</b>默认把它关掉（多个 {@code @SpringBootTest} 显式
- * 写 {@code false}），于是被测到的那套调度是 Netty event loop。两者不是同一套调度 —— 将来若把
- * {@code CandidateList} 的读取做成热路径，必须先在<b>限流开启</b>的形态下复核（见 {@code ConfigClient} 与
- * Task 10 报告里的同一条登记）。
+ * <p>聊天入口在弹性线程池上读取候选。上游 429 的共享熔断标记使用独立调度器。
  */
 @Configuration
 public class RouteConfig {
 
-    /**
-     * 跨实例熔断器。时钟用 {@code System::currentTimeMillis}（本机降级表的过期判定需要它）；
-     * Redis 不可用时它退化成本机表，检测与恢复都不依赖 Redis 可用。
-     */
+    /** 为跨实例熔断写入提供独立的有界调度器。 */
+    @Bean(name = "channelCircuitWriteScheduler", destroyMethod = "dispose")
+    public Scheduler channelCircuitWriteScheduler() {
+        return Schedulers.newBoundedElastic(2, 32, "channel-circuit-write");
+    }
+
+    /** 装配带本机镜像的跨实例熔断器。 */
     @Bean
-    public ChannelCircuitBreaker channelCircuitBreaker(StringRedisTemplate redis) {
-        return new ChannelCircuitBreaker(redis, System::currentTimeMillis);
+    public ChannelCircuitBreaker channelCircuitBreaker(
+            StringRedisTemplate redis, @Qualifier("channelCircuitWriteScheduler") Scheduler scheduler) {
+        return new ChannelCircuitBreaker(redis, System::currentTimeMillis,
+                scheduler, ChannelCircuitBreaker.WRITE_WAIT);
     }
 
     /**

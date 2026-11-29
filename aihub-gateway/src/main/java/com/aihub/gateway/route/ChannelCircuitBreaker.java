@@ -3,6 +3,9 @@ package com.aihub.gateway.route;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Scheduler;
+import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
 import java.util.Map;
@@ -10,8 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
 /**
- * 渠道熔断：上游回 429 时给该渠道打一个 <b>30 秒</b>的标记，让所有网关实例立刻停止往它上面打流量
- * （设计文档 §9：「上游 429 → 在 Redis 给该渠道打 30s 熔断标记，立即换渠道」）。
+ * 渠道熔断：上游回 429 时为该渠道发布一个 <b>30 秒</b>的共享标记，供各网关实例的后续路由判定使用。
  *
  * <p><b>为什么是 Redis TTL 而不是本机计时器</b>：熔断必须跨实例共享（一个实例发现的 429
  * 对另外九个同样有效），而 Redis 的 key TTL 是唯一能同时做到「共享」与「自动恢复」的载体。
@@ -31,8 +33,8 @@ import java.util.function.LongSupplier;
  * （抛异常，或返回 {@code null}）被查阅。所以 Redis 明确回答「无此标记」时会覆盖本机表里的旧标记；
  * 反之 Redis 变哑时本机表兜底。
  *
- * <p><b>本机表为什么是有界的</b>：它的键只有渠道 id，且只在打熔断标记时写入（每次 {@link #markOpen}
- * 都镜像一笔，Redis 成功与否都写），因此条目数上界是<b>配置里存在的渠道条数</b>（由 admin 配置
+ * <p><b>本机表为什么是有界的</b>：它的键只有渠道 id，且只在打熔断标记时写入（同步和异步打标都
+ * 镜像一笔），因此条目数上界是<b>配置里存在的渠道条数</b>（由 admin 配置
  * 决定的一个小数字，与请求量无关）——不是「每个请求一个键」的无界增长。另外读判定与
  * {@link #localOpenCount()} 都会顺带剔除已过期条目，所以正常恢复后表会自然收缩，无需后台清理线程。
  *
@@ -49,15 +51,26 @@ public class ChannelCircuitBreaker {
     /** spec 写死的 30 秒（§9）。改这个数字必须同时改这里与文档。 */
     public static final Duration OPEN_TTL = Duration.ofSeconds(30);
 
+    static final Duration WRITE_WAIT = Duration.ofMillis(500);
+
     public static final String OPEN_VALUE = "OPEN";
 
     private final StringRedisTemplate redis;
     private final LongSupplier clockMillis;
+    private final Scheduler writeScheduler;
+    private final Duration writeWait;
     private final Map<Long, Long> localOpen = new ConcurrentHashMap<>();
 
     public ChannelCircuitBreaker(StringRedisTemplate redis, LongSupplier clockMillis) {
+        this(redis, clockMillis, Schedulers.boundedElastic(), WRITE_WAIT);
+    }
+
+    ChannelCircuitBreaker(StringRedisTemplate redis, LongSupplier clockMillis,
+                          Scheduler writeScheduler, Duration writeWait) {
         this.redis = redis;
         this.clockMillis = clockMillis;
+        this.writeScheduler = writeScheduler;
+        this.writeWait = writeWait;
     }
 
     /** 该渠道当前是否被熔断。Redis 说不可用就查本机表（两处都不抛异常）。 */
@@ -69,18 +82,34 @@ public class ChannelCircuitBreaker {
         return isLocallyOpen(channelId);
     }
 
-    /** 上游 429 时由调用方调用。标记同时写入 Redis（跨实例权威）与本机降级表（Redis 变哑时的兜底）。 */
+    /** 同步写入本机镜像和共享标记。 */
     public void markOpen(long channelId) {
-        // 无条件镜像：Redis 这次写成功，也不代表这 30 秒内它一直可读。写失败只 WARN，绝不抛出。
         localOpen.put(channelId, clockMillis.getAsLong());
+        writeSharedMark(channelId);
+    }
+
+    /** 收到 429 时记录本机镜像，订阅后调度共享标记。 */
+    public Mono<Void> markOpenAsync(long channelId) {
+        localOpen.put(channelId, clockMillis.getAsLong());
+        return Mono.<Void>fromRunnable(() -> writeSharedMark(channelId))
+                .subscribeOn(writeScheduler)
+                .timeout(writeWait)
+                .onErrorResume(failure -> {
+                    log.warn("渠道 {} 的共享熔断标记未完成: {}", channelId, failure.getClass().getSimpleName());
+                    return Mono.empty();
+                })
+                // 首次订阅只启动一笔写入，响应取消后仍使用同一写入预算。
+                .cache();
+    }
+
+    private void writeSharedMark(long channelId) {
         try {
             redis.opsForValue().set(key(channelId), OPEN_VALUE, OPEN_TTL);
         } catch (RuntimeException e) {
-            log.warn("写入熔断标记失败（Redis 不可用），退化为本机熔断: {}", e.toString());
+            log.warn("渠道 {} 的共享熔断标记写入失败，已保留本机镜像: {}", channelId, e.toString());
+            return;
         }
-        // 只描述本方法确知的事实：调用方把该渠道标成了打开。本方法拿不到状态码，
-        // 因此不在这里断言「上游返回 429」——那是调用方（转发层）的上下文。
-        log.warn("渠道 {} 已标记熔断 {} 秒", channelId, OPEN_TTL.toSeconds());
+        log.warn("渠道 {} 已写入共享熔断标记，有效期 {} 秒", channelId, OPEN_TTL.toSeconds());
     }
 
     /** 手动清除（测试与运维用；正常恢复靠 TTL）。 */
