@@ -17,10 +17,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.REPLACE_CORRUPT;
+import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.WRITE_IF_NOT_OLDER;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -45,6 +44,8 @@ import static org.mockito.Mockito.when;
  */
 @SuppressWarnings("unchecked")
 class ConfigInvalidateContractTest {
+
+    private static final List<String> KEYS = List.of(ConfigCache.REDIS_KEY);
 
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     private final ValueOperations<String, String> valueOps = mock(ValueOperations.class);
@@ -81,10 +82,14 @@ class ConfigInvalidateContractTest {
         // ② 水位不能被重置成 NO_VERSION：那样一个**在飞的旧回填**（版本 5）会把刚删掉的
         //    陈旧共享条目重新写回去，等于让这次失效白做。水位应当抬到消息里的 9。
         cache.writeRedis(snapshotOfVersion(5L));
-        verify(valueOps, never()).set(eq(ConfigCache.REDIS_KEY), anyString(), any(Duration.class));
+        verify(redis, never()).execute(WRITE_IF_NOT_OLDER, KEYS, "5",
+                ConfigSnapshotCodec.encode(snapshotOfVersion(5L)), "600000");
 
-        cache.writeRedis(snapshotOfVersion(9L));             // 不旧于水位 → 允许
-        verify(valueOps).set(eq(ConfigCache.REDIS_KEY), anyString(), any(Duration.class));
+        ConfigSnapshot latest = snapshotOfVersion(9L);
+        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000"))
+                .thenReturn("");
+        cache.writeRedis(latest);
+        verify(redis).execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000");
     }
 
     @Test
@@ -96,10 +101,13 @@ class ConfigInvalidateContractTest {
         cache.invalidateAllCaches(7L);
 
         cache.writeRedis(snapshotOfVersion(8L));
-        verify(valueOps, never()).set(eq(ConfigCache.REDIS_KEY), anyString(), any(Duration.class));
+        verify(redis, never()).execute(WRITE_IF_NOT_OLDER, KEYS, "8",
+                ConfigSnapshotCodec.encode(snapshotOfVersion(8L)), "600000");
         ConfigSnapshot latest = snapshotOfVersion(9L);
+        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000"))
+                .thenReturn("");
         cache.writeRedis(latest);
-        verify(valueOps).set(ConfigCache.REDIS_KEY, ConfigSnapshotCodec.encode(latest), properties.snapshotTtl());
+        verify(redis).execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000");
     }
 
     @Test
@@ -115,6 +123,8 @@ class ConfigInvalidateContractTest {
         when(valueOps.get(ConfigCache.REDIS_KEY)).thenAnswer(invocation -> shared.get());
         when(redis.delete(ConfigCache.REDIS_KEY)).thenAnswer(invocation -> shared.getAndSet(null) != null);
         when(admin.configSnapshot()).thenReturn(Mono.just(Optional.of(newSnapshot)));
+        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(newSnapshot), "600000"))
+                .thenReturn("");
 
         ConfigCache cache = new ConfigCache(redis, properties);
         ConfigClient client = new ConfigClient(cache, admin, upstream, properties, registry);
@@ -125,5 +135,44 @@ class ConfigInvalidateContractTest {
         assertThat(served.version()).as("M3 的缺口：invalidate() 只清本地，紧接着 resolve() 又会采用 Redis 里的旧条目")
                 .isEqualTo(newSnapshot.version());
         verify(admin, times(1)).configSnapshot();
+    }
+
+    @Test
+    void sharedWinnerAdvancesTheLocalWatermark() {
+        ConfigSnapshot nine = snapshotOfVersion(9L);
+        ConfigSnapshot eleven = snapshotOfVersion(11L);
+        String ninePayload = ConfigSnapshotCodec.encode(nine);
+        String elevenPayload = ConfigSnapshotCodec.encode(eleven);
+        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "9", ninePayload, "600000"))
+                .thenReturn(ConfigSnapshotCodec.encode(snapshotOfVersion(10L)));
+        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "11", elevenPayload, "600000")).thenReturn("");
+        ConfigCache cache = new ConfigCache(redis, properties);
+
+        cache.writeRedis(nine);
+        cache.writeRedis(nine);
+        cache.writeRedis(eleven);
+
+        verify(redis, times(1)).execute(WRITE_IF_NOT_OLDER, KEYS, "9", ninePayload, "600000");
+        verify(redis).execute(WRITE_IF_NOT_OLDER, KEYS, "11", elevenPayload, "600000");
+        assertThat(cache.redisAvailable()).isTrue();
+    }
+
+    @Test
+    void lostRepairRaceDoesNotRecordTheCandidateAsWritten() {
+        String corrupt = "#v1|12||0\nC|broken";
+        ConfigSnapshot eleven = snapshotOfVersion(11L);
+        ConfigSnapshot ten = snapshotOfVersion(10L);
+        String elevenPayload = ConfigSnapshotCodec.encode(eleven);
+        String tenPayload = ConfigSnapshotCodec.encode(ten);
+        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "11", elevenPayload, "600000")).thenReturn(corrupt);
+        when(redis.execute(REPLACE_CORRUPT, KEYS, corrupt, elevenPayload, "600000")).thenReturn(0L);
+        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "10", tenPayload, "600000")).thenReturn("");
+        ConfigCache cache = new ConfigCache(redis, properties);
+
+        cache.writeRedis(eleven);
+        cache.writeRedis(ten);
+
+        verify(redis).execute(REPLACE_CORRUPT, KEYS, corrupt, elevenPayload, "600000");
+        verify(redis).execute(WRITE_IF_NOT_OLDER, KEYS, "10", tenPayload, "600000");
     }
 }

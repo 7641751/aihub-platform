@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
+import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.WRITE_IF_NOT_OLDER;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -100,7 +101,13 @@ class ConfigCacheTest {
 
     private ConfigCache cache(GatewayConfigProperties configProperties) {
         lenient().when(redis.opsForValue()).thenReturn(values);
+        stubSuccessfulRedisWrites();
         return new ConfigCache(redis, configProperties);
+    }
+
+    private void stubSuccessfulRedisWrites() {
+        lenient().when(redis.execute(eq(WRITE_IF_NOT_OLDER), eq(List.of(ConfigCache.REDIS_KEY)),
+                anyString(), anyString(), anyString())).thenReturn("");
     }
 
     /**
@@ -235,7 +242,8 @@ class ConfigCacheTest {
         assertThat(adminCalls).as("本地命中不得再回源 admin").hasValue(1);
         verify(redis).opsForValue();
         verify(values).get(ConfigCache.REDIS_KEY);
-        verify(values, never()).set(eq(ConfigCache.REDIS_KEY), anyString(), any(Duration.class));
+        verify(redis, never()).execute(eq(WRITE_IF_NOT_OLDER), eq(List.of(ConfigCache.REDIS_KEY)),
+                anyString(), anyString(), anyString());
     }
 
     @Test
@@ -258,15 +266,15 @@ class ConfigCacheTest {
         assertThat(loaded.channels()).extracting(ChannelDescriptor::id).containsExactly(33L);
         assertThat(client.current().channels()).as("第二次必须走本地缓存").extracting(ChannelDescriptor::id)
                 .containsExactly(33L);
-        verify(values).set(eq(ConfigCache.REDIS_KEY), eq(ConfigSnapshotCodec.encode(loaded)),
-                eq(properties.snapshotTtl()));
+        verify(redis).execute(WRITE_IF_NOT_OLDER, List.of(ConfigCache.REDIS_KEY), Long.toString(loaded.version()),
+                ConfigSnapshotCodec.encode(loaded), Long.toString(properties.snapshotTtl().toMillis()));
     }
 
     /**
      * 冷启动 + admin 可用：这一次回源必须<b>同时</b>填满两级缓存，且回源只发生一次。
      *
      * <p>{@code redisMissFallsToAdminAndBackfillsBothLevels} 只直接钉住了 Redis 回填的那一半
-     * （{@code set} 带 snapshotTtl），本地那一半是靠「第二次读走本地」间接推出来的。本用例把
+     * （写入脚本使用 snapshotTtl），本地那一半是靠「第二次读走本地」间接推出来的。本用例把
      * 「两级都被填满」与「admin 只被调用一次」直接钉住 —— 这正是任务书要求自证的
      * 「冷启动且 admin 可用时填充并缓存」这条行为本身。
      *
@@ -291,8 +299,8 @@ class ConfigCacheTest {
         assertThat(cache.local()).as("本地一级必须被回填，且 version 取自快照").isPresent()
                 .get().extracting(ConfigSnapshot::version).isEqualTo(7L);
         verify(values, times(1)).get(ConfigCache.REDIS_KEY);
-        verify(values).set(eq(ConfigCache.REDIS_KEY), eq(ConfigSnapshotCodec.encode(loaded)),
-                eq(properties.snapshotTtl()));
+        verify(redis).execute(WRITE_IF_NOT_OLDER, List.of(ConfigCache.REDIS_KEY), Long.toString(loaded.version()),
+                ConfigSnapshotCodec.encode(loaded), Long.toString(properties.snapshotTtl().toMillis()));
     }
 
     /**
@@ -447,7 +455,8 @@ class ConfigCacheTest {
         assertThat(adminCalls).as("故障期内的第二次读也不得回源（修复前每个请求都先回源一次，这里会是 2）")
                 .hasValue(1);
         assertThat(cache.local()).as("最近快照只留在内存里，绝不回填本地层").isEmpty();
-        verify(values, never()).set(eq(ConfigCache.REDIS_KEY), anyString(), any(Duration.class));
+        verify(redis, never()).execute(eq(WRITE_IF_NOT_OLDER), eq(List.of(ConfigCache.REDIS_KEY)),
+                anyString(), anyString(), anyString());
     }
 
     @Test
@@ -602,7 +611,8 @@ class ConfigCacheTest {
 
         client(adminReturning(Optional::empty)).current();
 
-        verify(values, never()).set(eq(ConfigCache.REDIS_KEY), anyString(), any(Duration.class));
+        verify(redis, never()).execute(eq(WRITE_IF_NOT_OLDER), eq(List.of(ConfigCache.REDIS_KEY)),
+                anyString(), anyString(), anyString());
     }
 
     /**
@@ -861,8 +871,8 @@ class ConfigCacheTest {
 
         assertThat(cache.local()).as("本地层绝不能被更旧的版本覆盖")
                 .get().extracting(ConfigSnapshot::version).isEqualTo(5L);
-        verify(values, never()).set(eq(ConfigCache.REDIS_KEY), eq(ConfigSnapshotCodec.encode(snapshot(3L, 33L))),
-                any(Duration.class));
+        verify(redis, never()).execute(eq(WRITE_IF_NOT_OLDER), eq(List.of(ConfigCache.REDIS_KEY)), eq("3"),
+                eq(ConfigSnapshotCodec.encode(snapshot(3L, 33L))), anyString());
 
         // 新版本仍然可以正常写入（守卫只拦倒退，不拦前进）。
         cache.putLocal(snapshot(6L, 66L));
@@ -887,7 +897,7 @@ class ConfigCacheTest {
      * <p>fixture 里控制面<b>始终</b>返回 v10（没有停机、也没有配置变更）：第一次读写入 Redis
      * （水位=10），等本地 TTL 与冷却窗口都过去（两者都取 80 ms，模拟 Redis 的 10 分钟 TTL 也到期）
      * 后第二次读三级全空、重新回源，拿到的还是 v10 —— 它必须被重新写进 Redis。
-     * 改成严格比较之前，下面第二个 {@code verify(values).set(...)} 会「Wanted but not invoked」。
+     * 改成严格比较之前，下面第二个 {@code verify(redis).execute(...)} 会「Wanted but not invoked」。
      *
      * <p>反方向（更旧的版本仍被拒绝）由
      * {@link #olderSnapshotNeverOverwritesANewerOneInEitherCacheLayer} 钉住，本修复没有放宽它。
@@ -908,6 +918,7 @@ class ConfigCacheTest {
         // M4 Task 1 的全量跑里实测红过一次（FAIL/PASS/PASS），机制就是这一条。
         // 推进假时钟取代 `Thread.sleep(150)`，断言一条都没有放宽。
         FakeClock clock = new FakeClock();
+        stubSuccessfulRedisWrites();
         when(redis.opsForValue()).thenReturn(values);
         ConfigCache cache = new ConfigCache(redis, shortLived, clock.ticker());
         ConfigClient client = new ConfigClient(cache, adminReturning(() -> {
@@ -916,21 +927,21 @@ class ConfigCacheTest {
         }), upstream, shortLived, registry, clock);
 
         assertThat(client.current().version()).as("第一次读：回源并回填两级").isEqualTo(10L);
-        verify(values).set(eq(ConfigCache.REDIS_KEY), eq(ConfigSnapshotCodec.encode(snapshot(10L, 44L))),
-                eq(shortLived.snapshotTtl()));
+        verify(redis).execute(WRITE_IF_NOT_OLDER, List.of(ConfigCache.REDIS_KEY), "10",
+                ConfigSnapshotCodec.encode(snapshot(10L, 44L)), Long.toString(shortLived.snapshotTtl().toMillis()));
 
         // 本地 80 ms TTL 与 80 ms 冷却窗口都过去（Redis 那份按 fixture 也已经读空）。
         clock.advance(Duration.ofMillis(150));
         assertThat(cache.local()).as("前置条件：本地副本必须已经过期").isEmpty();
-        clearInvocations(values);
+        clearInvocations(redis, values);
 
         ConfigSnapshot second = client.current();
 
         assertThat(second.version()).as("控制面没变，第二次读仍然服务 v10").isEqualTo(10L);
         assertThat(adminCalls).as("前置条件：确实重新回过源（不是被冷却窗口挡下的）").hasValue(2);
         assertThat(cache.local()).as("本地层被重新填入").isPresent();
-        verify(values).set(eq(ConfigCache.REDIS_KEY), eq(ConfigSnapshotCodec.encode(snapshot(10L, 44L))),
-                eq(shortLived.snapshotTtl()));
+        verify(redis).execute(WRITE_IF_NOT_OLDER, List.of(ConfigCache.REDIS_KEY), "10",
+                ConfigSnapshotCodec.encode(snapshot(10L, 44L)), Long.toString(shortLived.snapshotTtl().toMillis()));
     }
 
     /**
@@ -969,13 +980,13 @@ class ConfigCacheTest {
         assertThat(adminCalls).hasValue(1);
         assertThat(cache.local()).as("本地层已由更新的 v10 占据，v5 不得覆盖它").isPresent()
                 .get().extracting(ConfigSnapshot::version).isEqualTo(10L);
-        verify(values, never()).set(eq(ConfigCache.REDIS_KEY), eq(ConfigSnapshotCodec.encode(snapshot(5L, 55L))),
-                any(Duration.class));
+        verify(redis, never()).execute(eq(WRITE_IF_NOT_OLDER), eq(List.of(ConfigCache.REDIS_KEY)), eq("5"),
+                eq(ConfigSnapshotCodec.encode(snapshot(5L, 55L))), anyString());
 
         // 正向：更新的版本照常写得进去（守卫只拦倒退）。
         cache.writeRedis(snapshot(11L, 66L));
-        verify(values).set(eq(ConfigCache.REDIS_KEY), eq(ConfigSnapshotCodec.encode(snapshot(11L, 66L))),
-                eq(properties.snapshotTtl()));
+        verify(redis).execute(WRITE_IF_NOT_OLDER, List.of(ConfigCache.REDIS_KEY), "11",
+                ConfigSnapshotCodec.encode(snapshot(11L, 66L)), Long.toString(properties.snapshotTtl().toMillis()));
     }
 
     /**

@@ -10,8 +10,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+
+import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.REPLACE_CORRUPT;
+import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.WRITE_IF_NOT_OLDER;
 
 /**
  * 两级缓存的存储层（§6.3）：Caffeine（本机，30s TTL）+ Redis（跨实例共享）。<b>不含回源逻辑</b>
@@ -44,6 +48,8 @@ public class ConfigCache {
 
     /** Redis 里快照的唯一键。 */
     public static final String REDIS_KEY = "aihub:config:snapshot";
+
+    private static final List<String> REDIS_KEYS = List.of(REDIS_KEY);
 
     /** 「还没有观察到任何版本」的哨兵：任何真实 version（含 0）都比它大，所以首次写入永远放行。 */
     private static final long NO_VERSION = Long.MIN_VALUE;
@@ -173,21 +179,11 @@ public class ConfigCache {
     }
 
     /**
-     * 二级写入；失败只记日志（缓存是可丢的派生数据）。<b>带版本守卫</b>：version 必须<b>不旧于</b>本实例
-     * 在 Redis 上观察到的那一份（{@link #observedRedisVersion}）。
+     * 本机水位先过滤旧版本，Lua 再比较共享键中的版本并原子写入。空键可回填，同版本写入续期。
+     * 被更高版本拒绝时保留原键及 TTL，解码有效的共享快照会抬升本机水位。
      *
-     * <p><b>相等必须放行</b>（三次复审修复 1）。条目过期之后回源拿到的往往还是同一个版本（控制面
-     * 根本没变），若把等号也拦掉，本地层会正常回填而共享缓存永远填不回去 —— 此后每个实例都以本地
-     * TTL 的节奏（≈2 次/分钟/实例）去敲 admin，而不是大约每 10 分钟一次；Redis 重启或一次瞬时写
-     * 失败对那个版本留下同样的永久后果。<b>严格更旧</b>的版本仍然被拒绝 —— 那才是本守卫最初要挡的回归。
-     *
-     * <p>水位由「写入成功」与「{@link #readRedis()} 读到」共同推进，所以「回源在途时从 Redis 读到
-     * 一个更新的版本，随后那条更旧的回源结果回来」这条<b>同进程</b>路径已经被拦住。它<b>不需要</b>
-     * Lua/CAS（与本节早期版本里的披露相反）：观察与写入都在本进程里，水位就是那次观察的结论。
-     *
-     * <p>仍然拦不住的是<b>跨进程</b>的那一半：本实例既没读到过、也没写过别的实例刚写进去的 v7 时，
-     * 它手上那条更旧的 v5 会把 v7 覆盖掉。要堵这一半，必须在 Redis 侧用 Lua/CAS 把「读-比-写」
-     * 做成一个原子动作（M3 不具备条件；决策 16 之下 M4 之前也没有别的写入方）。
+     * <p>对需要经 Java 解码检查的字符串载荷，只在版本允许且原始值仍匹配时替换。
+     * 跨实例保护适用于使用该脚本的写入者，Redis 失败时由本地缓存与控制面继续服务。
      */
     public void writeRedis(ConfigSnapshot snapshot) {
         if (snapshot.version() < observedRedisVersion.get()) {
@@ -196,13 +192,35 @@ public class ConfigCache {
             return;
         }
         try {
-            redis.opsForValue().set(REDIS_KEY, ConfigSnapshotCodec.encode(snapshot), properties.snapshotTtl());
-            observedRedisVersion.accumulateAndGet(snapshot.version(), Math::max);
+            String payload = ConfigSnapshotCodec.encode(snapshot);
+            String ttlMillis = Long.toString(properties.snapshotTtl().toMillis());
+            String current = redis.execute(WRITE_IF_NOT_OLDER, REDIS_KEYS,
+                    Long.toString(snapshot.version()), payload, ttlMillis);
+            if (current == null) {
+                throw new IllegalStateException("配置快照写入脚本未返回结果");
+            }
+            if (current.isEmpty()) {
+                observedRedisVersion.accumulateAndGet(snapshot.version(), Math::max);
+            } else {
+                ConfigSnapshot winner = ConfigSnapshotCodec.decode(current);
+                if (winner != null) {
+                    observedRedisVersion.accumulateAndGet(winner.version(), Math::max);
+                }
+                // 共享键可能有 Java 编解码器可读、但 Lua 无法解析版本的载荷。
+                if (snapshot.version() >= observedRedisVersion.get()) {
+                    Long repaired = redis.execute(REPLACE_CORRUPT, REDIS_KEYS, current, payload, ttlMillis);
+                    if (Long.valueOf(1L).equals(repaired)) {
+                        observedRedisVersion.accumulateAndGet(snapshot.version(), Math::max);
+                    } else if (!Long.valueOf(0L).equals(repaired)) {
+                        throw new IllegalStateException("配置快照修复脚本返回异常");
+                    }
+                }
+            }
             redisUsable = true;
         } catch (RuntimeException e) {
             // 写失败**不**推进水位：水位代表「Redis 上已知存在的最高版本」，一次失败的写入并没有让
             // 任何版本存在，推进它只会让后面那些（仍然有效的）更旧回填被永久挡住。
-            log.warn("写入配置快照缓存失败，忽略: {}", e.toString());
+            log.warn("写入配置快照缓存失败，忽略: {}", e.getClass().getSimpleName());
             redisUsable = false;
         }
     }
