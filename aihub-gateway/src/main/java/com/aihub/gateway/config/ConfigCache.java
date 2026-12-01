@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.INVALIDATE;
 import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.REPLACE_CORRUPT;
 import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.WRITE_IF_NOT_OLDER;
 
@@ -38,7 +39,7 @@ import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.WRITE_IF_NOT_O
  *       「控制面没变」的那一个版本。拦掉等号会让共享缓存<b>永远</b>填不回去：此后每个实例改以本地 TTL
  *       的节奏（≈2 次/分钟）去敲 admin，正是两级缓存要消除的那种控制面压力。</li>
  * </ul>
- * 这条守卫只影响「覆盖已有条目」，不影响「首次写入」，因此不改变正常回填语义。
+ * 共享键为空时，回填仍须达到 Redis 中记录的最高失效版本。共享快照和失效水位的 TTL 独立计时。
  *
  * <p>所有 Redis 调用都吞异常：Redis 挂掉只是「二级缓存不可用」，一级与三级照常工作。
  */
@@ -49,7 +50,8 @@ public class ConfigCache {
     /** Redis 里快照的唯一键。 */
     public static final String REDIS_KEY = "aihub:config:snapshot";
 
-    private static final List<String> REDIS_KEYS = List.of(REDIS_KEY);
+    static final String INVALIDATED_VERSION_KEY = "{" + REDIS_KEY + "}:invalidated-version";
+    static final List<String> REDIS_KEYS = List.of(REDIS_KEY, INVALIDATED_VERSION_KEY);
 
     /** 「还没有观察到任何版本」的哨兵：任何真实 version（含 0）都比它大，所以首次写入永远放行。 */
     private static final long NO_VERSION = Long.MIN_VALUE;
@@ -129,29 +131,19 @@ public class ConfigCache {
         local.invalidateAll();
     }
 
-    /**
-     * 失效的<b>完整</b>含义：本地、共享条目、写入水位三者一起动。
-     *
-     * <p>只清本地是 M3 登记的缺口：紧接着的 {@code resolve()} 会读到 Redis 里<b>同样陈旧</b>的
-     * 共享条目并采用它，于是「配置变了」这个信号对多实例部署完全没有效果（实测 101 秒仍不可见）。
-     *
-     * <p><b>水位要抬到消息里的版本，而不是重置成 {@code NO_VERSION}</b>：重置会拆掉
-     * 「挡住在飞的旧回填把刚删掉的陈旧条目写回去」的唯一护栏 —— 那等于让这次失效白做。
-     *
-     * @param version 失效消息里带的版本（权威的"控制面已经到过这里"的证据）
-     */
+    /** 清除本地副本。记录共享失效水位与删除低版本快照在 Redis 中原子执行。 */
     public void invalidateAllCaches(long version) {
         local.invalidateAll();
-        // **先抬水位、再删条目**（顺序是承重的）：水位一旦抬到 version，任何比它旧的**在飞回填**
-        // 都会被 writeRedis 挡住；反过来的顺序（先删、后抬）留出一个窗口，一条更旧的回源结果可以
-        // 在两者之间把刚删掉的陈旧条目写回共享缓存 —— 那正是这条护栏要挡的东西。
         observedRedisVersion.accumulateAndGet(version, Math::max);
         try {
-            redis.delete(REDIS_KEY);
+            redis.execute(INVALIDATE, REDIS_KEYS, Long.toString(version), snapshotTtlMillis());
         } catch (RuntimeException e) {
-            // 删不掉只是「共享那一层没清干净」：本地已失效、水位已抬，回源仍会写回新版本。
-            log.warn("删除共享配置快照失败（本地已失效，回源仍会写回新版本）: {}", e.toString());
+            log.warn("更新共享配置快照失效水位失败: {}", e.getClass().getSimpleName());
         }
+    }
+
+    private String snapshotTtlMillis() {
+        return Long.toString(properties.snapshotTtl().toMillis());
     }
 
     /**
@@ -179,8 +171,9 @@ public class ConfigCache {
     }
 
     /**
-     * 本机水位先过滤旧版本，Lua 再比较共享键中的版本并原子写入。空键可回填，同版本写入续期。
-     * 被更高版本拒绝时保留原键及 TTL，解码有效的共享快照会抬升本机水位。
+     * 本机水位先过滤旧版本，Lua 再检查共享失效水位和已有快照版本并原子写入。
+     * 达到共享水位时可以回填空键，同版本写入续期。拒绝写入时保留共享键及 TTL。
+     * 读到有效的共享快照会抬升本机水位。
      *
      * <p>对需要经 Java 解码检查的字符串载荷，只在版本允许且原始值仍匹配时替换。
      * 跨实例保护适用于使用该脚本的写入者，Redis 失败时由本地缓存与控制面继续服务。
@@ -193,11 +186,12 @@ public class ConfigCache {
         }
         try {
             String payload = ConfigSnapshotCodec.encode(snapshot);
-            String ttlMillis = Long.toString(properties.snapshotTtl().toMillis());
-            String current = redis.execute(WRITE_IF_NOT_OLDER, REDIS_KEYS,
-                    Long.toString(snapshot.version()), payload, ttlMillis);
+            String ttlMillis = snapshotTtlMillis();
+            String version = Long.toString(snapshot.version());
+            String current = redis.execute(WRITE_IF_NOT_OLDER, REDIS_KEYS, version, payload, ttlMillis);
             if (current == null) {
-                throw new IllegalStateException("配置快照写入脚本未返回结果");
+                redisUsable = true;
+                return;
             }
             if (current.isEmpty()) {
                 observedRedisVersion.accumulateAndGet(snapshot.version(), Math::max);
@@ -208,7 +202,7 @@ public class ConfigCache {
                 }
                 // 共享键可能有 Java 编解码器可读、但 Lua 无法解析版本的载荷。
                 if (snapshot.version() >= observedRedisVersion.get()) {
-                    Long repaired = redis.execute(REPLACE_CORRUPT, REDIS_KEYS, current, payload, ttlMillis);
+                    Long repaired = redis.execute(REPLACE_CORRUPT, REDIS_KEYS, current, payload, ttlMillis, version);
                     if (Long.valueOf(1L).equals(repaired)) {
                         observedRedisVersion.accumulateAndGet(snapshot.version(), Math::max);
                     } else if (!Long.valueOf(0L).equals(repaired)) {

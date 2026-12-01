@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.INVALIDATE;
 import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.REPLACE_CORRUPT;
 import static com.aihub.gateway.config.ConfigSnapshotRedisScripts.WRITE_IF_NOT_OLDER;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -44,8 +45,6 @@ import static org.mockito.Mockito.when;
  */
 @SuppressWarnings("unchecked")
 class ConfigInvalidateContractTest {
-
-    private static final List<String> KEYS = List.of(ConfigCache.REDIS_KEY);
 
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     private final ValueOperations<String, String> valueOps = mock(ValueOperations.class);
@@ -77,19 +76,19 @@ class ConfigInvalidateContractTest {
 
         cache.invalidateAllCaches(9L);                       // 消息里带的是 9
 
-        verify(redis).delete(ConfigCache.REDIS_KEY);         // ① 共享条目必须被删
+        verify(redis).execute(INVALIDATE, ConfigCache.REDIS_KEYS, "9", "600000");
 
         // ② 水位不能被重置成 NO_VERSION：那样一个**在飞的旧回填**（版本 5）会把刚删掉的
         //    陈旧共享条目重新写回去，等于让这次失效白做。水位应当抬到消息里的 9。
         cache.writeRedis(snapshotOfVersion(5L));
-        verify(redis, never()).execute(WRITE_IF_NOT_OLDER, KEYS, "5",
+        verify(redis, never()).execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "5",
                 ConfigSnapshotCodec.encode(snapshotOfVersion(5L)), "600000");
 
         ConfigSnapshot latest = snapshotOfVersion(9L);
-        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000"))
+        when(redis.execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000"))
                 .thenReturn("");
         cache.writeRedis(latest);
-        verify(redis).execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000");
+        verify(redis).execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000");
     }
 
     @Test
@@ -101,13 +100,13 @@ class ConfigInvalidateContractTest {
         cache.invalidateAllCaches(7L);
 
         cache.writeRedis(snapshotOfVersion(8L));
-        verify(redis, never()).execute(WRITE_IF_NOT_OLDER, KEYS, "8",
+        verify(redis, never()).execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "8",
                 ConfigSnapshotCodec.encode(snapshotOfVersion(8L)), "600000");
         ConfigSnapshot latest = snapshotOfVersion(9L);
-        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000"))
+        when(redis.execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000"))
                 .thenReturn("");
         cache.writeRedis(latest);
-        verify(redis).execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000");
+        verify(redis).execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "9", ConfigSnapshotCodec.encode(latest), "600000");
     }
 
     @Test
@@ -121,9 +120,10 @@ class ConfigInvalidateContractTest {
         AtomicReference<String> shared = new AtomicReference<>(ConfigSnapshotCodec.encode(stale));
         when(redis.opsForValue()).thenReturn(valueOps);
         when(valueOps.get(ConfigCache.REDIS_KEY)).thenAnswer(invocation -> shared.get());
-        when(redis.delete(ConfigCache.REDIS_KEY)).thenAnswer(invocation -> shared.getAndSet(null) != null);
+        when(redis.execute(INVALIDATE, ConfigCache.REDIS_KEYS, "9", "600000"))
+                .thenAnswer(invocation -> shared.getAndSet(null) == null ? 0L : 1L);
         when(admin.configSnapshot()).thenReturn(Mono.just(Optional.of(newSnapshot)));
-        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "9", ConfigSnapshotCodec.encode(newSnapshot), "600000"))
+        when(redis.execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "9", ConfigSnapshotCodec.encode(newSnapshot), "600000"))
                 .thenReturn("");
 
         ConfigCache cache = new ConfigCache(redis, properties);
@@ -143,17 +143,17 @@ class ConfigInvalidateContractTest {
         ConfigSnapshot eleven = snapshotOfVersion(11L);
         String ninePayload = ConfigSnapshotCodec.encode(nine);
         String elevenPayload = ConfigSnapshotCodec.encode(eleven);
-        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "9", ninePayload, "600000"))
+        when(redis.execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "9", ninePayload, "600000"))
                 .thenReturn(ConfigSnapshotCodec.encode(snapshotOfVersion(10L)));
-        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "11", elevenPayload, "600000")).thenReturn("");
+        when(redis.execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "11", elevenPayload, "600000")).thenReturn("");
         ConfigCache cache = new ConfigCache(redis, properties);
 
         cache.writeRedis(nine);
         cache.writeRedis(nine);
         cache.writeRedis(eleven);
 
-        verify(redis, times(1)).execute(WRITE_IF_NOT_OLDER, KEYS, "9", ninePayload, "600000");
-        verify(redis).execute(WRITE_IF_NOT_OLDER, KEYS, "11", elevenPayload, "600000");
+        verify(redis, times(1)).execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "9", ninePayload, "600000");
+        verify(redis).execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "11", elevenPayload, "600000");
         assertThat(cache.redisAvailable()).isTrue();
     }
 
@@ -164,15 +164,15 @@ class ConfigInvalidateContractTest {
         ConfigSnapshot ten = snapshotOfVersion(10L);
         String elevenPayload = ConfigSnapshotCodec.encode(eleven);
         String tenPayload = ConfigSnapshotCodec.encode(ten);
-        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "11", elevenPayload, "600000")).thenReturn(corrupt);
-        when(redis.execute(REPLACE_CORRUPT, KEYS, corrupt, elevenPayload, "600000")).thenReturn(0L);
-        when(redis.execute(WRITE_IF_NOT_OLDER, KEYS, "10", tenPayload, "600000")).thenReturn("");
+        when(redis.execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "11", elevenPayload, "600000")).thenReturn(corrupt);
+        when(redis.execute(REPLACE_CORRUPT, ConfigCache.REDIS_KEYS, corrupt, elevenPayload, "600000", "11")).thenReturn(0L);
+        when(redis.execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "10", tenPayload, "600000")).thenReturn("");
         ConfigCache cache = new ConfigCache(redis, properties);
 
         cache.writeRedis(eleven);
         cache.writeRedis(ten);
 
-        verify(redis).execute(REPLACE_CORRUPT, KEYS, corrupt, elevenPayload, "600000");
-        verify(redis).execute(WRITE_IF_NOT_OLDER, KEYS, "10", tenPayload, "600000");
+        verify(redis).execute(REPLACE_CORRUPT, ConfigCache.REDIS_KEYS, corrupt, elevenPayload, "600000", "11");
+        verify(redis).execute(WRITE_IF_NOT_OLDER, ConfigCache.REDIS_KEYS, "10", tenPayload, "600000");
     }
 }

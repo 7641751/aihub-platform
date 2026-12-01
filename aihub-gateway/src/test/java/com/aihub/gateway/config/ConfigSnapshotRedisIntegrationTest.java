@@ -1,6 +1,9 @@
 package com.aihub.gateway.config;
 
 import com.aihub.common.config.ChannelDescriptor;
+import com.aihub.common.config.ConfigInvalidateCodec;
+import com.aihub.common.config.ConfigInvalidateMessage;
+import com.aihub.common.config.ConfigInvalidateTopology;
 import com.aihub.common.config.ConfigSnapshot;
 import com.aihub.common.config.ConfigSnapshotCodec;
 import com.aihub.common.config.ModelRouteDescriptor;
@@ -12,16 +15,24 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.data.redis.connection.Message;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.data.redis.listener.RedisMessageListenerContainer;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -30,6 +41,7 @@ import static org.mockito.Mockito.when;
 @EnabledIfSystemProperty(named = "aihub.test.redis.port", matches = "[0-9]+")
 class ConfigSnapshotRedisIntegrationTest {
     private static final String KEY = ConfigCache.REDIS_KEY;
+    private static final String FLOOR = "{aihub:config:snapshot}:invalidated-version";
     private static final GatewayConfigProperties PROPERTIES =
             new GatewayConfigProperties(Duration.ofSeconds(30), Duration.ofMinutes(10),
                     300, Duration.ofSeconds(5));
@@ -51,7 +63,7 @@ class ConfigSnapshotRedisIntegrationTest {
 
     @BeforeEach
     void clearSnapshot() {
-        redis.delete(KEY);
+        redis.delete(List.of(KEY, FLOOR));
     }
 
     @Test
@@ -113,12 +125,12 @@ class ConfigSnapshotRedisIntegrationTest {
         String winner = ConfigSnapshotCodec.encode(snapshot(13L));
         redis.opsForValue().set(KEY, corrupt);
         String observed = redis.execute(ConfigSnapshotRedisScripts.WRITE_IF_NOT_OLDER,
-                List.of(KEY), "11", replacement, "600000");
+                ConfigCache.REDIS_KEYS, "11", replacement, "600000");
         assertThat(observed).isEqualTo(corrupt);
         redis.opsForValue().set(KEY, winner);
 
         assertThat(redis.execute(ConfigSnapshotRedisScripts.REPLACE_CORRUPT,
-                List.of(KEY), observed, replacement, "600000")).isZero();
+                ConfigCache.REDIS_KEYS, observed, replacement, "600000", "11")).isZero();
         assertThat(redis.opsForValue().get(KEY)).isEqualTo(winner);
     }
 
@@ -195,6 +207,147 @@ class ConfigSnapshotRedisIntegrationTest {
         } finally {
             meters.close();
         }
+    }
+
+    @Test
+    void lateWriterCannotRefillAfterAnotherGatewayInvalidatesTheSnapshot() {
+        ConfigCache invalidator = new ConfigCache(redis, PROPERTIES);
+        ConfigCache lateWriter = new ConfigCache(redis, PROPERTIES);
+        ConfigCache coldReader = new ConfigCache(redis, PROPERTIES);
+        ConfigSnapshot stale = snapshot(9_007_199_254_740_992L);
+        ConfigSnapshot latest = snapshot(9_007_199_254_740_993L);
+
+        invalidator.writeRedis(stale);
+        invalidator.invalidateAllCaches(latest.version());
+        assertThat(coldReader.readRedis()).isEmpty();
+        lateWriter.writeRedis(stale);
+
+        assertThat(coldReader.readRedis()).isEmpty();
+        assertThat(lateWriter.redisAvailable()).isTrue();
+        lateWriter.writeRedis(latest);
+        assertThat(coldReader.readRedis()).contains(latest);
+    }
+
+    @Test
+    void outOfOrderAndDuplicateInvalidationsKeepTheCurrentSnapshotAndBothTtls() {
+        ConfigCache writer = new ConfigCache(redis, PROPERTIES);
+        ConfigCache subscriber = new ConfigCache(redis, PROPERTIES);
+        ConfigSnapshot latest = snapshot(12L);
+        writer.writeRedis(latest);
+        assertThat(redis.expire(KEY, Duration.ofSeconds(30))).isTrue();
+
+        subscriber.invalidateAllCaches(12L);
+        assertThat(writer.readRedis()).contains(latest);
+        assertThat(redis.expire(FLOOR, Duration.ofSeconds(30))).isTrue();
+
+        subscriber.invalidateAllCaches(11L);
+        subscriber.invalidateAllCaches(12L);
+
+        assertThat(redis.opsForValue().get(FLOOR)).isEqualTo("12");
+        assertThat(writer.readRedis()).contains(latest);
+        assertThat(redis.getExpire(KEY, TimeUnit.MILLISECONDS))
+                .isPositive().isLessThanOrEqualTo(30_000L);
+        assertThat(redis.getExpire(FLOOR, TimeUnit.MILLISECONDS))
+                .isPositive().isLessThanOrEqualTo(30_000L);
+    }
+
+    @Test
+    void repairRechecksInvalidationEvenIfTheOriginalValueStillMatches() {
+        String corrupt = "#v1|14||0\nC|broken";
+        String candidate = ConfigSnapshotCodec.encode(snapshot(12L));
+        redis.opsForValue().set(KEY, corrupt);
+        String observed = redis.execute(ConfigSnapshotRedisScripts.WRITE_IF_NOT_OLDER,
+                ConfigCache.REDIS_KEYS, "12", candidate, "600000");
+        assertThat(observed).isEqualTo(corrupt);
+
+        new ConfigCache(redis, PROPERTIES).invalidateAllCaches(13L);
+
+        assertThat(redis.opsForValue().get(KEY)).isEqualTo(corrupt);
+        assertThat(redis.execute(ConfigSnapshotRedisScripts.REPLACE_CORRUPT,
+                ConfigCache.REDIS_KEYS, observed, candidate, "600000", "12")).isZero();
+        assertThat(redis.opsForValue().get(KEY)).isEqualTo(corrupt);
+        ConfigSnapshot valid = snapshot(13L);
+        ConfigCache retry = new ConfigCache(redis, PROPERTIES);
+        retry.writeRedis(valid);
+        assertThat(retry.readRedis()).contains(valid);
+    }
+
+    @Test
+    void pubSubInvalidationProtectsAgainstAWriterWithSubscriptionDisabled() throws Exception {
+        var oldAdmin = mock(AdminClient.class);
+        var newAdmin = mock(AdminClient.class);
+        var oldReply = new CompletableFuture<Optional<ConfigSnapshot>>();
+        var requested = new CompletableFuture<Void>();
+        ConfigSnapshot stale = snapshot(11L);
+        ConfigSnapshot latest = snapshot(12L);
+        when(oldAdmin.configSnapshot()).thenReturn(Mono.defer(() -> {
+            requested.complete(null);
+            return Mono.fromFuture(oldReply);
+        }));
+        when(newAdmin.configSnapshot()).thenReturn(Mono.just(Optional.of(latest)));
+
+        var meters = new SimpleMeterRegistry();
+        var upstream = new UpstreamProperties("http://127.0.0.1:1", null, "m");
+        var lateWriter = new ConfigClient(new ConfigCache(redis, PROPERTIES), oldAdmin, upstream, PROPERTIES, meters);
+        var subscriberCache = new ConfigCache(redis, PROPERTIES);
+        var subscriberClient = new ConfigClient(subscriberCache, newAdmin, upstream, PROPERTIES, meters);
+        var received = new LinkedBlockingQueue<Long>();
+        var subscriber = new ConfigSubscriber(subscriberClient) {
+            @Override
+            public void onMessage(Message message, byte[] pattern) {
+                super.onMessage(message, pattern);
+                received.add(ConfigInvalidateCodec.decode(new String(message.getBody(), UTF_8)).version());
+            }
+        };
+        try (var unsubscribed = subscriptionContext(false, new ConfigSubscriber(lateWriter));
+             var subscribed = subscriptionContext(true, subscriber)) {
+            assertThat(unsubscribed.getBeansOfType(RedisMessageListenerContainer.class)).isEmpty();
+            assertThat(subscribed.getBean(RedisMessageListenerContainer.class).isListening()).isTrue();
+            var inFlight = lateWriter.refresh().toFuture();
+            try {
+                requested.get(5, TimeUnit.SECONDS);
+                subscriberCache.writeRedis(stale);
+                publishInvalidation(12L);
+                assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo(12L);
+                assertThat(redis.hasKey(KEY)).isFalse();
+
+                oldReply.complete(Optional.of(stale));
+                assertThat(inFlight.get(5, TimeUnit.SECONDS)).isEqualTo(stale);
+                assertThat(redis.hasKey(KEY)).isFalse();
+
+                assertThat(subscriberClient.refresh().block(Duration.ofSeconds(5))).isEqualTo(latest);
+                RedisScript<Long> expireTime = RedisScript.of("return redis.call('PEXPIRETIME', KEYS[1])", Long.class);
+                Long expiresAt = redis.execute(expireTime, List.of(KEY));
+                assertThat(expiresAt).isPositive();
+                publishInvalidation(11L);
+                assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo(11L);
+                assertThat(new ConfigCache(redis, PROPERTIES).readRedis()).contains(latest);
+                assertThat(redis.execute(expireTime, List.of(KEY))).isEqualTo(expiresAt);
+            } finally {
+                inFlight.cancel(true);
+            }
+        } finally {
+            meters.close();
+        }
+    }
+
+    private static AnnotationConfigApplicationContext subscriptionContext(boolean enabled, ConfigSubscriber subscriber) {
+        var context = new AnnotationConfigApplicationContext();
+        context.getEnvironment().getPropertySources().addFirst(new MapPropertySource(
+                "subscription-test", Map.of("aihub.config.invalidate-subscription", Boolean.toString(enabled))));
+        if (enabled) {
+            context.registerBean(LettuceConnectionFactory.class, () -> new LettuceConnectionFactory(
+                    "127.0.0.1", Integer.getInteger("aihub.test.redis.port")));
+        }
+        context.registerBean(ConfigSubscriber.class, () -> subscriber);
+        context.register(ConfigInvalidateSubscriptionConfig.class);
+        context.refresh();
+        return context;
+    }
+
+    private static void publishInvalidation(long version) {
+        String payload = ConfigInvalidateCodec.encode(new ConfigInvalidateMessage(version, "channel.update"));
+        assertThat(redis.convertAndSend(ConfigInvalidateTopology.CHANNEL, payload)).isEqualTo(1L);
     }
 
     private static ConfigSnapshot snapshot(long version) {
